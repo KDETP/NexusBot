@@ -7,6 +7,8 @@ const {
     Playlist,
     Song
 } = require("distube");
+const { getMusicArtist, normalizeMusicText, normalizeMusicTitle, rankMusicCandidates } = require("./musicSearch");
+const { applyFfmpegHeaders } = require("./musicStreamUtils");
 
 // Keep the executable configurable for hosts that install yt-dlp themselves.
 const bundledYtDlpPath = path.join(
@@ -149,10 +151,13 @@ function getInputOptions(input) {
     try {
         const url = new URL(input);
         const isYouTube = /(^|\.)youtube\.com$/i.test(url.hostname);
+        const hasVideoId = url.hostname.toLowerCase() === "youtu.be"
+            ? url.pathname.split("/").filter(Boolean).length > 0
+            : url.searchParams.has("v");
 
         // A shared watch link often includes its source playlist. Play only the
         // requested video; a playlist-only URL is still expanded (up to 50).
-        if (isYouTube && url.searchParams.has("v") && url.searchParams.has("list")) {
+        if ((isYouTube || url.hostname.toLowerCase() === "youtu.be") && hasVideoId && url.searchParams.has("list")) {
             options.push("--no-playlist");
         }
     } catch {
@@ -269,9 +274,16 @@ async function rejectUnavailableStream(info) {
     const status = response.status;
     await response.body?.cancel().catch(() => {});
 
-    if ([401, 403, 404, 410, 429].includes(status)) {
+    // This Node fetch is only a preflight. A 403 here is not an authoritative
+    // FFmpeg result: the CDN can treat the two clients differently. Let the
+    // real player make the request with yt-dlp's headers and report its result.
+    if (shouldRejectUnavailableProbe(status)) {
         throw new Error(`Le serveur du flux audio a répondu HTTP ${status}.`);
     }
+}
+
+function shouldRejectUnavailableProbe(status) {
+    return status !== 403 && (status < 200 || status >= 300);
 }
 
 function toSong(plugin, info, options) {
@@ -281,19 +293,21 @@ function toSong(plugin, info, options) {
         throw new DisTubeError("YTDLP_PLUGIN_INVALID_SONG", "Le résultat n'a pas de lien source exploitable.");
     }
 
-    return new Song(
+    const rawArtist = info.artist || info.album_artist || info.artists || info.creator || info.uploader;
+    const artist = Array.isArray(rawArtist) ? rawArtist.filter(Boolean).join(", ") : String(rawArtist || "");
+    const song = new Song(
         {
             plugin,
             source: info.extractor_key || info.extractor || "yt-dlp",
             playFromSource: true,
             id: String(info.id || url),
-            name: info.title || info.fulltitle || "Sans titre",
+            name: info.track || info.title || info.fulltitle || "Sans titre",
             url,
             isLive: Boolean(info.is_live),
             duration: info.is_live ? 0 : Number(info.duration) || 0,
             thumbnail: info.thumbnail || info.thumbnails?.[0]?.url,
             uploader: {
-                name: info.uploader,
+                name: info.uploader || artist,
                 url: info.uploader_url
             },
             views: info.view_count,
@@ -304,12 +318,15 @@ function toSong(plugin, info, options) {
         },
         options
     );
+
+    song.artist = artist;
+    return song;
 }
 
 class NexusYtDlpPlugin extends ExtractorPlugin {
     constructor() {
         super();
-        this.searchCandidates = new WeakMap();
+        this.fallbackCandidates = new WeakMap();
         this.verifiedStreams = new WeakMap();
     }
 
@@ -350,19 +367,46 @@ class NexusYtDlpPlugin extends ExtractorPlugin {
         }
     }
 
-    async searchSong(query, options) {
+    async getSearchCandidates(query, options) {
         const result = await this.resolve(`ytsearch5:${query}`, options);
         const candidates = result instanceof Playlist ? result.songs : [result];
+        return rankMusicCandidates(query, candidates);
+    }
+
+    rememberMusicCandidates(song, candidates) {
+        if (!song || typeof song !== "object") return;
+
+        const title = normalizeMusicTitle(song.name);
+        const artist = normalizeMusicText(getMusicArtist(song));
+        const compatible = (Array.isArray(candidates) ? candidates : []).filter(candidate =>
+            candidate && candidate !== song &&
+            normalizeMusicTitle(candidate.name) === title &&
+            normalizeMusicText(getMusicArtist(candidate)) === artist
+        );
+
+        this.fallbackCandidates.set(song, [song, ...compatible]);
+    }
+
+    async searchSong(query, options) {
+        const ranked = await this.getSearchCandidates(query, options);
+        const preferred = ranked[0]?.song;
+        const preferredTitle = normalizeMusicTitle(preferred?.name);
+        const preferredArtist = normalizeMusicText(getMusicArtist(preferred));
+        const compatible = ranked.filter(({ song }) =>
+            normalizeMusicTitle(song.name) === preferredTitle &&
+            normalizeMusicText(getMusicArtist(song)) === preferredArtist
+        );
 
         // Search results can contain unavailable, private, or region-blocked
-        // uploads. Try the next candidate instead of failing on the first hit.
-        for (let index = 0; index < candidates.length; index += 1) {
-            const song = candidates[index];
+        // uploads. Try another result from the same artist/title, not a cover
+        // by a different artist, before giving up.
+        for (const { song } of compatible) {
 
             try {
-                const streamUrl = await this.resolveStreamURL(song);
-                this.searchCandidates.set(song, candidates.slice(index));
-                this.verifiedStreams.set(song, { url: streamUrl, checkedAt: Date.now() });
+                const stream = await this.resolveStream(song);
+                this.rememberMusicCandidates(song, compatible.map(candidate => candidate.song));
+                this.verifiedStreams.set(song, { ...stream, checkedAt: Date.now() });
+                this.applySongHeaders(song, stream.headers);
                 return song;
             } catch (error) {
                 // Keep trying the remaining search results.
@@ -376,8 +420,8 @@ class NexusYtDlpPlugin extends ExtractorPlugin {
     }
 
     async getStreamURL(song) {
-        const alternatives = this.searchCandidates.get(song);
-        this.searchCandidates.delete(song);
+        const alternatives = this.fallbackCandidates.get(song);
+        this.fallbackCandidates.delete(song);
         const candidates = alternatives?.length ? alternatives : [song];
         let lastError;
 
@@ -385,12 +429,26 @@ class NexusYtDlpPlugin extends ExtractorPlugin {
             try {
                 const verified = this.verifiedStreams.get(candidate);
                 this.verifiedStreams.delete(candidate);
+                const stream = verified && Date.now() - verified.checkedAt <= VERIFIED_STREAM_MAX_AGE_MS
+                    ? verified
+                    : await this.resolveStream(candidate);
 
-                if (verified && Date.now() - verified.checkedAt <= VERIFIED_STREAM_MAX_AGE_MS) {
-                    return verified.url;
+                if (candidate !== song) {
+                    Object.assign(song, {
+                        id: candidate.id,
+                        name: candidate.name,
+                        url: candidate.url,
+                        duration: candidate.duration,
+                        thumbnail: candidate.thumbnail,
+                        uploader: candidate.uploader,
+                        views: candidate.views,
+                        artist: candidate.artist
+                    });
+                    if (song.stream && candidate.stream) song.stream.id = candidate.stream.id;
                 }
 
-                return await this.resolveStreamURL(candidate);
+                this.applySongHeaders(song, stream.headers);
+                return stream.url;
             } catch (error) {
                 lastError = error;
             }
@@ -399,7 +457,15 @@ class NexusYtDlpPlugin extends ExtractorPlugin {
         throw lastError || new DisTubeError("YTDLP_ERROR", "Aucun flux audio exploitable n'a été trouvé.");
     }
 
-    async resolveStreamURL(song) {
+    applySongHeaders(song, headers) {
+        const guildId = song?.member?.guild?.id || song?.metadata?.channel?.guildId || song?.metadata?.guildId;
+        if (!guildId || !this.distube?.getQueue) return;
+
+        const queue = this.distube.getQueue(guildId);
+        applyFfmpegHeaders(queue, headers);
+    }
+
+    async resolveStream(song) {
         if (!song.url) {
             throw new DisTubeError(
                 "YTDLP_PLUGIN_INVALID_SONG",
@@ -419,7 +485,7 @@ class NexusYtDlpPlugin extends ExtractorPlugin {
             // continue to another public version before DisTube starts FFmpeg.
             await rejectUnavailableStream(info);
 
-            return info.url;
+            return { url: info.url, headers: info.http_headers || {} };
         } catch (error) {
             throw new DisTubeError("YTDLP_ERROR", error.message || String(error));
         }
@@ -430,4 +496,10 @@ class NexusYtDlpPlugin extends ExtractorPlugin {
     }
 }
 
-module.exports = { NexusYtDlpPlugin, ytDlpPath };
+module.exports = {
+    NexusYtDlpPlugin,
+    getInputOptions,
+    shouldRejectUnavailableProbe,
+    toSong,
+    ytDlpPath
+};
